@@ -1,0 +1,57 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: DynamoDB-driven orchestration of Databricks jobs with Lambda
+
+Parameters:
+  DatabricksHost:
+    Type: String
+  DatabricksToken:
+    Type: String
+    NoEcho: true  # TODO: replace with a Secrets Manager reference
+
+Globals:
+  Function:
+    Runtime: python3.12
+    CodeUri: src/
+    Timeout: 60
+    Environment:
+      Variables:
+        CONFIG_TABLE: !Ref ConfigTable
+        DATABRICKS_HOST: !Ref DatabricksHost
+        DATABRICKS_TOKEN: !Ref DatabricksToken
+
+Resources:
+  ConfigTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: databricks-job-config
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: job_name, AttributeType: S }
+      KeySchema:
+        - { AttributeName: job_name, KeyType: HASH }
+
+  TriggerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: trigger.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref ConfigTable }
+      Events:
+        DailyPipeline:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(0 6 * * ? *)
+            Input: '{"pipeline": "daily"}'
+
+  MonitorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: monitor.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref ConfigTable }
+      Events:
+        Poll:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(5 minutes)
