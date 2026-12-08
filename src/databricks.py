@@ -1,18 +1,18 @@
 """Tiny Databricks Jobs API 2.1 client (stdlib only, no extra dependencies)."""
 import json
-import os
 import urllib.request
 
-HOST = os.environ["DATABRICKS_HOST"].rstrip("/")  # e.g. https://adb-123.azuredatabricks.net
-TOKEN = os.environ["DATABRICKS_TOKEN"]            # TODO: load from Secrets Manager in production
+from secret_manager import load_credentials
 
 
 def _call(method: str, path: str, body: dict | None = None) -> dict:
+    creds = load_credentials()
+    host = creds["DATABRICKS_HOST"].rstrip("/")
     req = urllib.request.Request(
-        f"{HOST}/api/2.1{path}",
+        f"{host}/api/2.1{path}",
         method=method,
         data=json.dumps(body).encode() if body else None,
-        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {creds['DATABRICKS_TOKEN']}", "Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read())

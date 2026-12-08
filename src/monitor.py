@@ -14,20 +14,20 @@ def handler(event, context):
     for job in cfg.get_running_jobs():
         status = databricks.get_run_state(int(job["last_run_id"]))
         if status != "RUNNING":
-            cfg.set_status(job["job_name"], status)
+            cfg.set_status(job["step_id"], status)
             finished_pipelines.add(job["pipeline"])
-            print(f"{job['job_name']} finished: {status}")
+            print(f"{job['step_id']} finished: {status}")
 
     # 2. For each pipeline that progressed, start the jobs that are now unblocked.
     started = []
     for pipeline in finished_pipelines:
         jobs = cfg.get_pipeline_jobs(pipeline)
-        status = {j["job_name"]: j.get("last_status") for j in jobs}
+        status = {j["step_id"]: j.get("last_status") for j in jobs}
         for job in jobs:
-            deps = job.get("depends_on") or []
-            if status[job["job_name"]] == "PENDING" and deps and all(status.get(d) == "SUCCESS" for d in deps):
+            deps = cfg.get_dependencies(job)
+            if status[job["step_id"]] == "PENDING" and deps and all(status.get(d) == "SUCCESS" for d in deps):
                 start_job(job)
-                started.append(job["job_name"])
+                started.append(job["step_id"])
             # A failed dependency leaves downstream jobs PENDING (no retry - keep it simple).
 
     return {"started": started}
