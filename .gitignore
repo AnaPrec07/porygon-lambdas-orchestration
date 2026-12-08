@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.aws-sam/
+.venv/
+config/jobs.local.json
+out.json

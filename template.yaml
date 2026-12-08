@@ -1,13 +1,24 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: DynamoDB-driven orchestration of Databricks jobs with Lambda
+Description: Event-driven orchestration of Databricks jobs from a DynamoDB-defined DAG
 
 Parameters:
-  DatabricksHost:
+  DatabricksSecretId:
     Type: String
-  DatabricksToken:
+    Default: databricks-credentials
+    Description: Secrets Manager secret (create it first, see docs/DEMO.md) with DATABRICKS_HOST, DATABRICKS_TOKEN, WEBHOOK_USER, WEBHOOK_PASSWORD
+  DailySchedule:
     Type: String
-    NoEcho: true  # TODO: replace with a Secrets Manager reference
+    Default: cron(0 6 * * ? *)
+  DailyScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Use DISABLED for the demo so nothing starts on its own
+  RetryDelaySeconds:
+    Type: Number
+    Default: 300
+    Description: Wait before an automatic retry of a failed step (max 900). Use 30 for the demo
 
 Globals:
   Function:
@@ -17,10 +28,14 @@ Globals:
     Environment:
       Variables:
         CONFIG_TABLE: !Ref ConfigTable
-        DATABRICKS_HOST: !Ref DatabricksHost
-        DATABRICKS_TOKEN: !Ref DatabricksToken
+        RUNS_TABLE: !Ref RunsTable
+        QUEUE_URL: !Ref Queue
+        ALERT_TOPIC_ARN: !Ref AlertTopic
+        DATABRICKS_SECRET_ID: !Ref DatabricksSecretId
+        RETRY_DELAY_SECONDS: !Ref RetryDelaySeconds
 
 Resources:
+  # ---- state ---------------------------------------------------------------
   ConfigTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -31,27 +46,133 @@ Resources:
       KeySchema:
         - { AttributeName: step_id, KeyType: HASH }
 
-  TriggerFunction:
-    Type: AWS::Serverless::Function
+  RunsTable:
+    Type: AWS::DynamoDB::Table
     Properties:
-      Handler: trigger.handler
-      Policies:
-        - DynamoDBCrudPolicy: { TableName: !Ref ConfigTable }
-      Events:
-        DailyPipeline:
-          Type: ScheduleV2
-          Properties:
-            ScheduleExpression: cron(0 6 * * ? *)
-            Input: '{"pipeline": "daily"}'
+      TableName: pipeline-runs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: databricks_run_id, AttributeType: N }
+        - { AttributeName: active, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: dbx-run-index
+          KeySchema: [{ AttributeName: databricks_run_id, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+        - IndexName: active-index
+          KeySchema: [{ AttributeName: active, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
 
-  MonitorFunction:
+  # ---- messaging -------------------------------------------------------------
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 360  # at least 6x the worker timeout
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    # Subscribe your email (or AWS Chatbot) after deploy, see docs/DEMO.md
+
+  # ---- compute ---------------------------------------------------------------
+  WorkerFunction:
     Type: AWS::Serverless::Function
     Properties:
-      Handler: monitor.handler
+      Handler: worker.handler
+      ReservedConcurrentExecutions: 5
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref ConfigTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref RunsTable }
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub "${RunsTable.Arn}/index/*"
+        - SQSSendMessagePolicy: { QueueName: !GetAtt Queue.QueueName }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertTopic.TopicName }
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${DatabricksSecretId}-*"
       Events:
-        Poll:
-          Type: ScheduleV2
+        Messages:
+          Type: SQS
           Properties:
-            ScheduleExpression: rate(5 minutes)
+            Queue: !GetAtt Queue.Arn
+            BatchSize: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  WebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: webhook.handler
+      ReservedConcurrentExecutions: 5
+      FunctionUrlConfig:
+        AuthType: NONE  # the handler checks the Basic credentials itself
+      Policies:
+        - SQSSendMessagePolicy: { QueueName: !GetAtt Queue.QueueName }
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${DatabricksSecretId}-*"
+
+  # ---- schedules: EventBridge Scheduler writes straight to the queue --------------
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: send-to-queue
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt Queue.Arn
+
+  DailyStartSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      ScheduleExpression: !Ref DailySchedule
+      State: !Ref DailyScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt Queue.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"type": "start", "pipeline": "daily"}'  # run_key defaults to today (UTC)
+
+  ReconcileSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED  # the safety net always runs
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt Queue.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"type": "reconcile"}'
+
+Outputs:
+  QueueUrl:
+    Value: !Ref Queue
+  WebhookUrl:
+    Value: !GetAtt WebhookFunctionUrl.FunctionUrl
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
