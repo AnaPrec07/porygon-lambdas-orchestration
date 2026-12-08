@@ -1,6 +1,50 @@
 [
-  {"job_name": "bronze_ingest", "pipeline": "daily", "databricks_job_id": 111, "depends_on": [], "enabled": true},
-  {"job_name": "silver_clean",  "pipeline": "daily", "databricks_job_id": 222, "depends_on": ["bronze_ingest"], "enabled": true},
-  {"job_name": "gold_report",   "pipeline": "daily", "databricks_job_id": 333, "depends_on": ["silver_clean"], "enabled": true,
-   "job_parameters": {"env": "prod"}}
+  {
+    "step_id": {"S": "bronze_ingestion"},
+    "pipeline": {"S": "daily"},
+    "layer": {"S": "bronze"},
+    "databricks_job_id": {"N": "111"},
+    "depends_on": {"L": [{"S": ""}]},
+    "enabled": {"BOOL": true}
+  },
+  {
+    "step_id": {"S": "silver_average_rating"},
+    "pipeline": {"S": "daily"},
+    "layer": {"S": "silver"},
+    "databricks_job_id": {"N": "222"},
+    "depends_on": {"L": [{"S": "bronze_ingestion"}]},
+    "enabled": {"BOOL": true}
+  },
+  {
+    "step_id": {"S": "silver_user_categories"},
+    "pipeline": {"S": "daily"},
+    "layer": {"S": "silver"},
+    "databricks_job_id": {"N": "333"},
+    "depends_on": {"L": [{"S": "bronze_ingestion"}]},
+    "enabled": {"BOOL": true}
+  },
+  {
+    "step_id": {"S": "gold_property_type_ratings"},
+    "pipeline": {"S": "daily"},
+    "layer": {"S": "gold"},
+    "databricks_job_id": {"N": "444"},
+    "depends_on": {"L": [{"S": "silver_average_rating"}]},
+    "enabled": {"BOOL": true}
+  },
+  {
+    "step_id": {"S": "gold_user_category_summary"},
+    "pipeline": {"S": "daily"},
+    "layer": {"S": "gold"},
+    "databricks_job_id": {"N": "555"},
+    "depends_on": {"L": [{"S": "silver_user_categories"}]},
+    "enabled": {"BOOL": true}
+  },
+  {
+    "step_id": {"S": "gold_engagement_kpis"},
+    "pipeline": {"S": "daily"},
+    "layer": {"S": "gold"},
+    "databricks_job_id": {"N": "666"},
+    "depends_on": {"L": [{"S": "silver_average_rating"}, {"S": "silver_user_categories"}]},
+    "enabled": {"BOOL": true}
+  }
 ]

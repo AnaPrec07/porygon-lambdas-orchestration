@@ -27,9 +27,9 @@ Resources:
       TableName: databricks-job-config
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
-        - { AttributeName: job_name, AttributeType: S }
+        - { AttributeName: step_id, AttributeType: S }
       KeySchema:
-        - { AttributeName: job_name, KeyType: HASH }
+        - { AttributeName: step_id, KeyType: HASH }
 
   TriggerFunction:
     Type: AWS::Serverless::Function
